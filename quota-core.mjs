@@ -1,4 +1,4 @@
-export const QUOTA_BASELINE_SCHEMA = 1;
+export const QUOTA_BASELINE_SCHEMA = 2;
 
 export function historyLiveStartFor(date = new Date()) {
   const d = date instanceof Date ? date : new Date(date);
@@ -26,6 +26,36 @@ const decodeGroup = row => ({
   source: String(row?.[3] || 'app')
 });
 
+
+export function auditTime(value){
+  if(value==null)return null;
+  const ms=typeof value.toMillis==='function'?value.toMillis():typeof value==='number'?value:typeof value==='string'?Date.parse(value):typeof value.seconds==='number'?value.seconds*1000+Math.floor((value.nanoseconds||0)/1e6):NaN;
+  return Number.isFinite(ms)&&ms>0?ms:null;
+}
+export function auditGroups(groups=[]){
+  return groups.map(g=>({members:canonicalIds(g.members||g.participants||[]),driver:String(g.driver||g.driverId||'')}));
+}
+const auditKey=g=>JSON.stringify([g.members,g.driver]);
+export function auditEntries(day={}){
+  const events=Object.values(day.tripAudit||{}).map(e=>({...e,atMs:auditTime(e.at)??auditTime(e.atMs),before:auditGroups(e.before||[]),after:auditGroups(e.after||[])}));
+  if(events.length)return events.map(({at,...e})=>e);
+  if(!(day.groups||[]).length)return [];
+  return [{kind:'legacy',actor:day.updatedBy||null,atMs:auditTime(day.updatedAt)??auditTime(day.updatedAtMs),before:[],after:auditGroups(day.groups)}];
+}
+export function auditChange(day={},next=[],actor,atMs){
+  const before=auditGroups(day.groups||[]),after=auditGroups(next);
+  const oldKeys=new Set(before.map(auditKey)),newKeys=new Set(after.map(auditKey));
+  const removed=before.filter(g=>!newKeys.has(auditKey(g))),added=after.filter(g=>!oldKeys.has(auditKey(g)));
+  if(!removed.length&&!added.length)return null;
+  return {kind:removed.length?(added.length?'modified':'deleted'):'validated',actor:actor||null,atMs,before:removed,after:added};
+}
+export function archiveAudit(day){
+  const entries=auditEntries(day);
+  // Retain original event keys; archived legacy-only rows are display data.
+  if(!Object.keys(day.tripAudit||{}).length)return {updatedBy:day.updatedBy||null,updatedAtMs:auditTime(day.updatedAt)??auditTime(day.updatedAtMs)};
+  return {tripAudit:Object.fromEntries(Object.entries(day.tripAudit).map(([id,e])=>[id,{kind:e.kind,actor:e.actor||null,atMs:auditTime(e.at)??auditTime(e.atMs),before:auditGroups(e.before||[]),after:auditGroups(e.after||[])}]))};
+}
+
 const archiveOnly = (docs, liveStart) => (docs || []).filter(d => String(d?.id || '') < liveStart);
 
 export function makeArchiveBaseline({
@@ -40,7 +70,8 @@ export function makeArchiveBaseline({
   const tripDays = archiveOnly(tripDaysDocs, liveStart).map(({ id, data = {} }) => [
     String(id),
     String(data.source || ''),
-    (data.groups || []).map(g => normalizeGroup(g, data.source || 'app'))
+    (data.groups || []).map(g => normalizeGroup(g, data.source || 'app')),
+    archiveAudit(data)
   ]);
 
   const encodeStatus = ({ id, data = {} }) => [
@@ -151,8 +182,8 @@ export function applyArchiveBaseline(baseline, maps) {
   [tripDays, availability, legacyStatus, plans].forEach(map => clearArchiveRange(map, liveStart));
 
   for (const row of baseline.tripDays) {
-    const [id, source, groups] = row;
-    tripDays.set(id, { date: id, source: source || 'app', groups: (groups || []).map(decodeGroup) });
+    const [id, source, groups, audit] = row;
+    tripDays.set(id, { date: id, source: source || 'app', groups: (groups || []).map(decodeGroup), ...(audit||{}) });
   }
   for (const row of baseline.availability) {
     const [id, date, profileId, status, time] = row;

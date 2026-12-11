@@ -10,7 +10,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js';
 import {
   HISTORY_LIVE_START, makeArchiveBaseline, splitBaselineParts, combineBaselineParts,
-  isValidBaseline, selectFreshBaseline, applyArchiveBaseline, replaceLiveEntries
+  isValidBaseline, selectFreshBaseline, applyArchiveBaseline, replaceLiveEntries, auditEntries, auditChange
 } from './quota-core.mjs';
 const ENV = globalThis.COVOIT_ENV || {};
 const firebaseConfig = ENV.firebaseConfig || {};
@@ -73,11 +73,11 @@ let delleUnsubscribe = null;
 // dans 5 petits documents de configuration. Les collections volumineuses ne sont
 // ensuite écoutées en temps réel que pour la période récente.
 const QUOTA_BASELINE_DOC_IDS={
-  meta:'quotaBaselineMetaV1',trips:'quotaBaselineTripsV1',availability:'quotaBaselineAvailabilityV1',
-  legacyStatus:'quotaBaselineLegacyV1',plans:'quotaBaselinePlansV1'
+  meta:'quotaBaselineMetaV2',trips:'quotaBaselineTripsV2',availability:'quotaBaselineAvailabilityV2',
+  legacyStatus:'quotaBaselineLegacyV2',plans:'quotaBaselinePlansV2'
 };
 const QUOTA_DIRTY_PLAN_ID='_quotaBaselineDirtyV1';
-const QUOTA_LOCAL_KEY=`covoiturage:${firebaseConfig.projectId}:quotaBaselineV1`;
+const QUOTA_LOCAL_KEY=`covoiturage:${firebaseConfig.projectId}:quotaBaselineV2`;
 let quotaBaseline=null;
 let quotaBaselineReady=false;
 let quotaBaselinePromise=null;
@@ -103,7 +103,7 @@ async function readServerQuotaBaseline(){
   const names=Object.keys(QUOTA_BASELINE_DOC_IDS);
   const snaps=await Promise.all(names.map(name=>getDoc(doc(db,'config',QUOTA_BASELINE_DOC_IDS[name]))));
   if(snaps.some(x=>!x.exists()))return null;
-  const parts=Object.fromEntries(names.map((name,i)=>[name,snaps[i].data()]));
+  const parts=Object.fromEntries(names.map((name,i)=>{const part=snaps[i].data();if(typeof part.rowsJson==='string')part.rows=JSON.parse(part.rowsJson);return [name,part];}));
   // Au premier lancement d'un nouveau mois, la baseline du mois précédent
   // est volontairement ignorée puis reconstruite avec la nouvelle frontière.
   if(Object.values(parts).some(part=>part?.liveStart!==HISTORY_LIVE_START))return null;
@@ -112,7 +112,7 @@ async function readServerQuotaBaseline(){
 async function publishQuotaBaseline(baseline){
   if(linkedProfileId!=='igor')return false;
   const parts=splitBaselineParts(baseline),batch=writeBatch(db);
-  for(const [name,id] of Object.entries(QUOTA_BASELINE_DOC_IDS))batch.set(doc(db,'config',id),{...parts[name],updatedAt:serverTimestamp()});
+  for(const [name,id] of Object.entries(QUOTA_BASELINE_DOC_IDS)){const {rows,...meta}=parts[name];batch.set(doc(db,'config',id),{...meta,...(rows?{rowsJson:JSON.stringify(rows)}:{}),updatedAt:serverTimestamp()});}
   await batch.commit();return true;
 }
 async function rebuildQuotaBaseline({publish=true}={}){
@@ -931,6 +931,21 @@ async function assertLiveGroupStatus(date,members,driver=null){
   const unanswered=checked.filter(x=>!x.response||x.response.ownerTime!==x.constraint.time||x.response.response!=='yes');
   if(unanswered.length)throw new Error('Une ou plusieurs réponses aux impératifs sont encore attendues pour ce groupe.');
 }
+
+function writeAuditedTrip(tx,ref,day,groups,date){
+  const actor=linkedProfileId||profileId,atMs=Date.now(),event=auditChange(day,groups,actor,atMs);
+  if(!event)return day;
+  const additions={};
+  if(!Object.keys(day.tripAudit||{}).length){
+    const legacy=auditEntries(day)[0];if(legacy)additions.legacy=legacy;
+  }
+  const id=crypto.randomUUID();
+  additions[id]=event;
+  const source=IS_TEST?'test':'app';
+  tx.set(ref,{date,groups,source,updatedBy:actor,updatedAt:serverTimestamp(),tripAudit:{...additions,[id]:{...event,at:serverTimestamp()}}},{merge:true});
+  return {...day,date,groups,source,updatedBy:actor,updatedAt:atMs,tripAudit:{...day.tripAudit,...additions}};
+}
+
 async function validateSingleGroupForDate(ds,g,planGroups=[]){
   const validationGate=tripValidationAvailability(ds);
   if(!validationGate.allowed)throw new Error(validationGate.message);
@@ -944,19 +959,19 @@ async function validateSingleGroupForDate(ds,g,planGroups=[]){
   await assertLiveGroupStatus(ds,members,driver);
   const normalizedPlan=(planGroups.length?planGroups:displayedPlan(ds)).map(x=>({id:x.id||crypto.randomUUID(),members:canonical(x.members||x.participants||[]),driver:x.driver||x.driverId}));
   const normalizedGroup={id:g.id||crypto.randomUUID(),members,driver,source:IS_TEST?'test':'app'};
-  const tripRef=doc(db,'tripDays',ds),planRef=doc(db,'plans',ds);let merged=[];
+  const tripRef=doc(db,'tripDays',ds),planRef=doc(db,'plans',ds);let merged=[],savedDay;
   await runTransaction(db,async tx=>{
-    const snap=await tx.get(tripRef),existing=snap.exists()?(snap.data().groups||[]):[];
+    const snap=await tx.get(tripRef),day=snap.exists()?snap.data():{},existing=day.groups||[];
     const key=groupMembersKey(normalizedGroup);
     const remaining=existing.filter(x=>!((normalizedGroup.id&&x.id===normalizedGroup.id)||groupMembersKey(x)===key));
     const overlap=groupsHaveOverlap([...remaining,normalizedGroup]);
     if(overlap)throw new Error(`${label(overlap)} apparaît déjà dans un autre groupe validé.`);
     merged=[...remaining,normalizedGroup];
     const complete=normalizedPlan.length>0&&normalizedPlan.every(pg=>merged.some(v=>groupMembersKey(v)===groupMembersKey(pg)&&(v.driver||v.driverId)===pg.driver));
-    tx.set(tripRef,{date:ds,groups:merged,source:IS_TEST?'test':'app',updatedAt:serverTimestamp(),updatedBy:profileId},{merge:true});
+    savedDay=writeAuditedTrip(tx,tripRef,day,merged,ds);
     tx.set(planRef,{date:ds,groups:normalizedPlan,validatedAt:complete?serverTimestamp():null,updatedAt:serverTimestamp(),updatedBy:profileId},{merge:true});
   });
-  tripDays.set(ds,{date:ds,groups:merged,source:IS_TEST?'test':'app',updatedBy:profileId});
+  tripDays.set(ds,savedDay);
   plans.set(ds,{date:ds,groups:normalizedPlan,updatedBy:profileId});
   if(activePage('tomorrow'))renderTomorrow();if(activePage('groups')){renderGroups();renderValidatedInfo(ds);}if(activePage('history')){renderSummary();renderHistory();}
   scheduleQuotaBaselineRebuild(ds);toast(`✓ Groupe ${members.map(label).join(' · ')} enregistré`);
@@ -978,16 +993,18 @@ function loadValidatedIntoPlan(date){
   openPage('groups'); renderGroups(); toast('Trajet chargé pour modification.');
 }
 async function deleteHistoryGroup(date,id){
-  const day=tripDays.get(date);if(!day)return;const groups=(day.groups||[]).filter(g=>(g.id||'')!==id);
+  if(!tripDays.get(date))return;
   if(!confirm(`Supprimer ce trajet du ${fmtDate(date)} ?`))return;
-  const previous=day;
-  if(groups.length)tripDays.set(date,{...day,groups,updatedBy:profileId});else tripDays.delete(date);
-  if(activePage('tomorrow'))renderTomorrow();if(activePage('groups')){renderGroups();renderValidatedInfo(date);}if(activePage('history')){renderSummary();renderHistory();}
-  toast('Trajet supprimé · enregistrement…');
   try{
-    if(groups.length)await setDoc(doc(db,'tripDays',date),{...day,groups,updatedAt:serverTimestamp(),updatedBy:profileId});else await deleteDoc(doc(db,'tripDays',date));
-    scheduleQuotaBaselineRebuild(date);toast('✓ Trajet supprimé');
-  }catch(e){tripDays.set(date,previous);refreshForData('tripDays');alert(friendlyError(e));}
+    const ref=doc(db,'tripDays',date);
+    const saved=await runTransaction(db,async tx=>{
+      const snap=await tx.get(ref);if(!snap.exists())return null;
+      const day=snap.data(),groups=(day.groups||[]).filter((g,i)=>(g.id||`${date}-${i}`)!==id);
+      return writeAuditedTrip(tx,ref,day,groups,date);
+    });
+    if(saved)tripDays.set(date,saved);else tripDays.delete(date);
+    refreshForData('tripDays');scheduleQuotaBaselineRebuild(date);toast('✓ Trajet supprimé');
+  }catch(e){alert(friendlyError(e));}
 }
 
 function periodMatch(date,period){if(period==='month')return date.startsWith(currentYM());if(period==='year')return date.startsWith(`${nowYear()}-`);return true;}
@@ -1009,8 +1026,33 @@ function buildHistoryCounterSnapshots(trips){
   const states=new Map(),snapshots=new Map(); const ordered=[...trips].sort((a,b)=>a.date.localeCompare(b.date)||String(a.id).localeCompare(String(b.id)));
   for(const t of ordered){const members=canonical(t.participants),key=members.join('|');let state=states.get(key);if(!state){state=Object.fromEntries(members.map(p=>[p,0]));states.set(key,state);}if(t.driver in state)state[t.driver]++;snapshots.set(`${t.date}|${t.id}`,{...state});}return snapshots;
 }
+
+function renderTripAudit(){
+  const host=$('tripAuditList');if(!host)return;
+  host.replaceChildren();
+  if(!tripDaysReady){host.textContent='Chargement du journal…';return;}
+  const rows=[];
+  tripDays.forEach((day,date)=>auditEntries(day).forEach(event=>rows.push({...event,date})));
+  rows.sort((a,b)=>(b.atMs||Date.parse(b.date+'T00:00:00Z'))-(a.atMs||Date.parse(a.date+'T00:00:00Z'))||b.date.localeCompare(a.date));
+  const titles={validated:'Validation',modified:'Modification',deleted:'Suppression',legacy:'Dernier enregistrement connu'};
+  const describe=groups=>groups.map(g=>g.members.map(label).join(', ')+' (conducteur : '+(g.driver?label(g.driver):'inconnu')+')').join(' ; ');
+  const count=$('tripAuditCount');if(count)count.textContent=rows.length>200?`200 / ${rows.length}`:String(rows.length);
+  for(const e of rows.slice(0,200)){
+    const row=document.createElement('div');row.className='trip-audit-row';
+    const title=document.createElement('strong');title.textContent=(titles[e.kind]||'Enregistrement')+' · '+(e.actor?label(e.actor):'Auteur non enregistré');
+    const meta=document.createElement('div');meta.className='small muted';meta.textContent='Trajet du '+fmtDate(e.date)+' · '+(e.atMs?new Date(e.atMs).toLocaleString('fr-FR',{timeZone:APP_TIME_ZONE}):'Date d’action inconnue');
+    row.append(title,meta);
+    for(const [prefix,groups] of [['Avant : ',e.before],['Après : ',e.after]]){
+      if(!groups?.length)continue;const line=document.createElement('div');line.className='small';line.textContent=(e.kind==='legacy'?'Trajet enregistré : ':prefix)+describe(groups);row.append(line);
+    }
+    host.append(row);
+  }
+  if(!rows.length)host.textContent='Aucun trajet enregistré.';
+}
+
 function renderHistory(){
   if(!$('historyList'))return;
+  renderTripAudit();
   if(!tripDaysReady){
     $('historyCount').textContent='…';
     $('historyList').innerHTML='<div class="empty">Chargement de l’historique…</div>';
@@ -1654,10 +1696,19 @@ async function validateGroupsForDate(ds,groups){
   }
   for(const g of groups)await assertLiveGroupStatus(ds,g.members,g.driver);
   const existing=tripDays.get(ds),same=existing?.groups?.length&&normalizedGroupSignature(existing.groups)===normalizedGroupSignature(groups);if(existing?.groups?.length&&!same&&!confirm(`Des trajets sont déjà validés pour ${fmtDate(ds)}. Les remplacer ?`))return;
-  const normalized=groups.map(g=>({id:g.id||crypto.randomUUID(),members:canonical(g.members),driver:g.driver,source:IS_TEST?'test':'app'})); const previousTrip=tripDays.get(ds),previousPlan=plans.get(ds);
-  tripDays.set(ds,{date:ds,groups:normalized,source:IS_TEST?'test':'app',updatedBy:profileId}); plans.set(ds,{date:ds,groups:normalized,updatedBy:profileId}); if(activePage('tomorrow'))renderTomorrow(); if(activePage('groups')){renderGroups();renderValidatedInfo(ds);} if(activePage('history')){renderSummary();renderHistory();}
-  try{await Promise.all([setDoc(doc(db,'tripDays',ds),{date:ds,groups:normalized,source:IS_TEST?'test':'app',updatedAt:serverTimestamp(),updatedBy:profileId}),setDoc(doc(db,'plans',ds),{date:ds,groups:normalized,validatedAt:serverTimestamp(),updatedAt:serverTimestamp(),updatedBy:profileId})]);scheduleQuotaBaselineRebuild(ds);toast('✓ Trajet enregistré');}
-  catch(e){if(previousTrip)tripDays.set(ds,previousTrip);else tripDays.delete(ds);if(previousPlan)plans.set(ds,previousPlan);else plans.delete(ds);refreshForData('tripDays');refreshForData('plans');throw e;}
+  const normalized=groups.map(g=>({id:g.id||crypto.randomUUID(),members:canonical(g.members),driver:g.driver,source:IS_TEST?'test':'app'}));
+  const tripRef=doc(db,'tripDays',ds),planRef=doc(db,'plans',ds);
+  const expected=normalizedGroupSignature(existing?.groups||[]);
+  const saved=await runTransaction(db,async tx=>{
+    const snap=await tx.get(tripRef),day=snap.exists()?snap.data():{};
+    const actual=normalizedGroupSignature(day.groups||[]),wanted=normalizedGroupSignature(normalized);
+    if(actual!==expected&&actual!==wanted)throw new Error('Un autre utilisateur a modifié ce trajet. Actualise avant de valider.');
+    const result=writeAuditedTrip(tx,tripRef,day,normalized,ds);
+    tx.set(planRef,{date:ds,groups:normalized,validatedAt:serverTimestamp(),updatedAt:serverTimestamp(),updatedBy:profileId});
+    return result;
+  });
+  tripDays.set(ds,saved);plans.set(ds,{date:ds,groups:normalized,updatedBy:profileId});
+  refreshForData('tripDays');refreshForData('plans');scheduleQuotaBaselineRebuild(ds);toast('✓ Trajet enregistré');
 }
 
 async function resetTestTrip(ds){
