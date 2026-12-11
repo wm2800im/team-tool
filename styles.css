@@ -365,3 +365,5 @@ html[data-theme="dark"] .group-balance-card{background:#151b22}
 }
 .nocar-toggle{display:flex;align-items:center;gap:8px;margin:6px 0 2px;font-size:13px;color:var(--muted);cursor:pointer}
 .nocar-toggle input{width:18px;height:18px;margin:0;accent-color:var(--brand)}
+
+.trip-audit-list{display:grid;gap:8px}.trip-audit-row{border-bottom:1px solid currentColor;border-color:rgba(127,127,127,.23);padding:10px 0;overflow-wrap:anywhere}.trip-audit-row:last-child{border-bottom:0}.trip-audit-row .small{margin-top:4px}
