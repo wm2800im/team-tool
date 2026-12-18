@@ -22,6 +22,7 @@ jobs:
           node --check service-worker.js
           node --check notify-core.mjs
           node --check notify-runner.mjs
+          node --check christmas.js
       - name: Vérifier la configuration Firebase PROD
         run: |
           grep -q 'environment: "production"' public-config.js
